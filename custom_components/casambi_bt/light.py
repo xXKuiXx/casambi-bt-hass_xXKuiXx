@@ -260,16 +260,7 @@ class CasambiLightGroup(CasambiLight, CasambiNetworkGroup):
             supported_modes.remove(ColorMode.COLOR_TEMP)
 
         if len(supported_modes) == 0:
-            unit_modes = [
-                uc.type for unit in group.units for uc in unit.unitType.controls
-            ]
-            if (
-                UnitControlType.DIMMER in unit_modes
-                or UnitControlType.TEMPERATURE in unit_modes
-            ):
-                supported_modes.add(ColorMode.BRIGHTNESS)
-            else:
-                supported_modes.add(ColorMode.ONOFF)
+            supported_modes.add(ColorMode.BRIGHTNESS)
         self._attr_supported_color_modes = supported_modes
 
         desc = TypedEntityDescription(
@@ -291,6 +282,9 @@ class CasambiLightGroup(CasambiLight, CasambiNetworkGroup):
                 unit.unitType.get_control(UnitControlType.DIMMER)
                 and unit.state is not None
             ):
+                return unit.state.dimmer
+        for unit in self._unit_map.values():
+            if unit.state is not None and unit.state.dimmer is not None:
                 return unit.state.dimmer
         return None
 
