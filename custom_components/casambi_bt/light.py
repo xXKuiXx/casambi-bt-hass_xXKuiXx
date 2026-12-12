@@ -258,9 +258,13 @@ class CasambiLightGroup(CasambiLight, CasambiNetworkGroup):
         #  - How does the SetTemperature opcode work (for casambi-bt)?
         if ColorMode.COLOR_TEMP in supported_modes:
             supported_modes.remove(ColorMode.COLOR_TEMP)
+            if len(supported_modes) == 0:
+                supported_modes.add(ColorMode.BRIGHTNESS)
 
-        if len(supported_modes) == 0:
-            supported_modes.add(ColorMode.BRIGHTNESS)
+        if len(supported_modes) == 0 or supported_modes == {ColorMode.ONOFF}:
+            supported_modes = {ColorMode.BRIGHTNESS}
+        elif len(supported_modes) > 1 and ColorMode.ONOFF in supported_modes:
+            supported_modes.remove(ColorMode.ONOFF)
         self._attr_supported_color_modes = supported_modes
 
         desc = TypedEntityDescription(
