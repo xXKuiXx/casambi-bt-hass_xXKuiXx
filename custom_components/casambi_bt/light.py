@@ -100,7 +100,7 @@ class CasambiLight(CasambiEntity, LightEntity, metaclass=ABCMeta):
             elif UnitControlType.ONOFF in unit_modes:
                 supported.add(ColorMode.ONOFF)
             else:
-                supported.add(ColorMode.UNKNOWN)
+                supported.add(ColorMode.ONOFF)
 
         return supported
 
@@ -260,7 +260,16 @@ class CasambiLightGroup(CasambiLight, CasambiNetworkGroup):
             supported_modes.remove(ColorMode.COLOR_TEMP)
 
         if len(supported_modes) == 0:
-            supported_modes.add(ColorMode.UNKNOWN)
+            unit_modes = [
+                uc.type for unit in group.units for uc in unit.unitType.controls
+            ]
+            if (
+                UnitControlType.DIMMER in unit_modes
+                or UnitControlType.TEMPERATURE in unit_modes
+            ):
+                supported_modes.add(ColorMode.BRIGHTNESS)
+            else:
+                supported_modes.add(ColorMode.ONOFF)
         self._attr_supported_color_modes = supported_modes
 
         desc = TypedEntityDescription(
