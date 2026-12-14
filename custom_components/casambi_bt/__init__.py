@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Iterable
+import contextlib
 import logging
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from CasambiBt import Casambi, Group, Scene, Unit, UnitControlType
 from CasambiBt.errors import AuthenticationError, BluetoothError, NetworkNotFoundError
@@ -25,6 +26,11 @@ from homeassistant.helpers.httpx_client import get_async_client
 from .const import DOMAIN, PLATFORMS
 
 _LOGGER: Final = logging.getLogger(__name__)
+
+INITIAL_CONNECT_TIMEOUT_S: Final = 30.0
+RECONNECT_TIMEOUT_S: Final = 20.0
+DISCONNECT_TIMEOUT_S: Final = 10.0
+RECONNECT_DELAYS_S: Final[tuple[int, ...]] = (30, 60, 120, 300)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -78,6 +84,8 @@ class CasambiApi:
         self._callback_map: dict[int, list[Callable[[Unit], None]]] = {}
         self._cancel_bluetooth_callback: Callable[[], None] | None = None
         self._reconnect_lock = asyncio.Lock()
+        self._reconnect_task: asyncio.Task[None] | None = None
+        self._unloading = False
         self._first_disconnect = True
 
     def _register_bluetooth_callback(self) -> None:
@@ -88,8 +96,8 @@ class CasambiApi:
             bluetooth.BluetoothScanningMode.ACTIVE,
         )
 
-    async def connect(self) -> None:
-        """Connect to the Casmabi network."""
+    async def connect(self, *, timeout_s: float = INITIAL_CONNECT_TIMEOUT_S) -> None:
+        """Connect to the Casambi network."""
         try:
             device = bluetooth.async_ble_device_from_address(
                 self.hass, self.address, connectable=True
@@ -100,8 +108,13 @@ class CasambiApi:
             self.casa.registerDisconnectCallback(self._casa_disconnect)
             self.casa.registerUnitChangedHandler(self._unit_changed_handler)
 
-            await self.casa.connect(device, self.password)
+            async with asyncio.timeout(timeout_s):
+                await self.casa.connect(device, self.password)
             self._first_disconnect = True
+        except TimeoutError as err:
+            raise ConfigEntryNotReady(
+                f"Timed out connecting to network {self.address}"
+            ) from err
         except BluetoothError as err:
             raise ConfigEntryNotReady("Failed to use bluetooth") from err
         except NetworkNotFoundError as err:
@@ -152,65 +165,89 @@ class CasambiApi:
 
     async def disconnect(self) -> None:
         """Disconnects from the controller and disables automatic reconnect."""
-        async with self._reconnect_lock:
-            if self._cancel_bluetooth_callback is not None:
-                self._cancel_bluetooth_callback()
-                self._cancel_bluetooth_callback = None
+        self._unloading = True
+        if self._cancel_bluetooth_callback is not None:
+            self._cancel_bluetooth_callback()
+            self._cancel_bluetooth_callback = None
 
-            # This needs to happen before we disconnect.
-            # We don't want to be informed about disconnects initiated by us.
-            self.casa.unregisterDisconnectCallback(self._casa_disconnect)
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._reconnect_task
+        self._reconnect_task = None
 
-            try:
-                await self.casa.disconnect()
-            except Exception:
-                _LOGGER.exception("Error during disconnect.")
-            self.casa.unregisterUnitChangedHandler(self._unit_changed_handler)
+        # This needs to happen before we disconnect.
+        # We don't want to be informed about disconnects initiated by us.
+        self.casa.unregisterDisconnectCallback(self._casa_disconnect)
+        self.casa.unregisterUnitChangedHandler(self._unit_changed_handler)
+
+        try:
+            async with asyncio.timeout(DISCONNECT_TIMEOUT_S):
+                async with self._reconnect_lock:
+                    await self.casa.disconnect()
+        except TimeoutError:
+            _LOGGER.warning("Timed out while disconnecting from %s.", self.address)
+        except Exception:
+            _LOGGER.exception("Error during disconnect.")
+
+    def _schedule_reconnect(self, coro: Callable[[], Any], name: str) -> None:
+        if self._unloading:
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = self.conf_entry.async_create_background_task(
+            self.hass, coro(), name
+        )
 
     @callback
     def _casa_disconnect(self) -> None:
-        if self._first_disconnect:
-            self._first_disconnect = False
-            self.conf_entry.async_create_background_task(
-                self.hass, self._delayed_reconnect(), "Delayed reconnect"
-            )
+        if self._unloading:
+            return
+        self._first_disconnect = False
+        self._schedule_reconnect(self._delayed_reconnect, "Delayed reconnect")
 
     async def _delayed_reconnect(self) -> None:
-        await asyncio.sleep(30)
+        idx = 0
+        while not self._unloading and not self.casa.connected:
+            delay = RECONNECT_DELAYS_S[min(idx, len(RECONNECT_DELAYS_S) - 1)]
+            idx += 1
+            await asyncio.sleep(delay)
 
-        async with self._reconnect_lock:
-            if self.casa.connected:
+            if self._unloading or self.casa.connected:
                 return
 
-        _LOGGER.debug("Starting delayed reconnect.")
-        device = bluetooth.async_ble_device_from_address(self.hass, self.address)
-        if device is not None:
+            _LOGGER.debug("Starting delayed reconnect (attempt %i).", idx)
+            device = bluetooth.async_ble_device_from_address(
+                self.hass, self.address, connectable=True
+            )
+            if device is None:
+                _LOGGER.debug(
+                    "Skipping reconnect: device %s not visible.", self.address
+                )
+                return
+
+            if await self.try_reconnect():
+                return
+
+    async def try_reconnect(self) -> bool:
+        """Attempt to reconnect to the Casambi network with bounded timeouts."""
+        if self._unloading or self._reconnect_lock.locked():
+            return False
+
+        async with self._reconnect_lock:
+            if self._unloading or self.casa.connected:
+                return self.casa.connected
+
+            with contextlib.suppress(AttributeError, TimeoutError):
+                async with asyncio.timeout(DISCONNECT_TIMEOUT_S):
+                    await self.casa.disconnect()
+
             try:
-                await self.try_reconnect()
-            except Exception:
-                _LOGGER.exception("Error during reconnect. This is not unusual.")
-        else:
-            _LOGGER.debug("Skipping reconnect. HA reports device not present.")
-
-    async def try_reconnect(self) -> None:
-        """Attemtps to reconnect to the Casambi network. Disconnects first to ensure a consitent state."""
-        if self._reconnect_lock.locked():
-            return
-
-        # Use locking to ensure that only one reconnect can happen at a time.
-        # Not sure if this is necessary.
-        await self._reconnect_lock.acquire()
-
-        try:
-            try:
-                await self.casa.disconnect()
-            # HACK: This is a workaround for https://github.com/lkempf/casambi-bt-hass/issues/26
-            # We don't actually need to disconnect except to clean up so this should be ok to ignore.
-            except AttributeError:
-                _LOGGER.debug("Unexpected failure during disconnect.")
-            await self.connect()
-        finally:
-            self._reconnect_lock.release()
+                await self.connect(timeout_s=RECONNECT_TIMEOUT_S)
+            except (ConfigEntryNotReady, ConfigEntryError, BluetoothError) as err:
+                _LOGGER.debug("Casambi reconnect failed: %s", err)
+                return False
+            return True
 
     def register_unit_updates(self, unit: Unit, c: Callable[[Unit], None]) -> None:
         """Register a callback for unit updates.
@@ -241,7 +278,9 @@ class CasambiApi:
         service_info: bluetooth.BluetoothServiceInfoBleak,
         _change: bluetooth.BluetoothChange,
     ) -> None:
-        if not self.casa.connected and service_info.connectable:
-            self.conf_entry.async_create_background_task(
-                self.hass, self.try_reconnect(), "Reconnect"
-            )
+        if (
+            not self._unloading
+            and not self.casa.connected
+            and service_info.connectable
+        ):
+            self._schedule_reconnect(self.try_reconnect, "Reconnect")
